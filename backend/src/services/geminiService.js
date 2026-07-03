@@ -130,3 +130,54 @@ const buildPrompt = ({rawText, targetRole}) => {
     ].join("\n");
 }
 
+async function callGemini(prompt) {
+    const result  = await ai.models.generateContent({
+        model: 'env.geminiModel',
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        config:{
+            responseMimeType: 'application/json',
+            responseSchema: responseSchema,
+            temperature: 0.4,
+        }
+    });
+    
+    const text = typeof result?.text === "function" ? result.text() : null;
+    if(!text){
+        throw new ApiError(500, 'Invalid response from Gemini API');
+    }
+    return {
+        text,
+        usage: result.usageMetadata || {},
+    };
+
+}
+
+async function analyzeResume({rawText, targetRole}) {
+    if(!ai){
+        throw new ApiError(500, 'Gemini API key is not configured');
+    }
+    const prompt = buildPrompt({rawText, targetRole});
+    let lastError = null;
+    for (let attempt = 0; attempt <= 3; attempt++) {
+        try {
+            const {text, usage} = await callGemini(prompt);
+            const parsed = JSON.parse(text);
+            const validationResult = analysisValidator.parse(parsed);
+            
+            return {
+                analysis: validationResult,
+                model: 'env.geminiModel',
+                promptTokens: usage.promptTokens || 0,
+                responseTokens: usage.responseTokens || 0,
+            };
+        } catch (error) {
+            lastError = error;
+            if (attempt === 2) break;
+        }
+    }
+    throw ApiError.internal('Failed to analyze resume after multiple attempts', lastError);
+}
+
+module.exports = {
+    analyzeResume,
+};

@@ -7,9 +7,12 @@ const {requireAuth} = require('../middleware/auth')
 const {validate} = require('../middleware/validate')
 const {uploadPdf} = require('../middleware/upload')
 const ResumeVersion = require('../models/ResumeVersion')
+const {analyzeLimiter} = require('../middlerware/rateLimit')
+const {analyzeResume} = require('../services/geminiService')
+const Anaysis = require('../models/Analysis')
 const {extractText} = require('../services/pdfService')
 const {parseResume: parseStructured} = require('../services/structureParser')
-
+const {diffText, summarize} = require('../services/diffService')
 const Resume = require('../models/Resume')
 const router = express.Router();
 router.use(requireAuth);
@@ -116,10 +119,197 @@ router.delete(
         const resume = await loadOwnedResume(req);
         const versions = await ResumeVersion.find({resumeId: resume._id});
         await ResumeVersion.deleteMany({resumeId:resume._id});
+        await Anaysis.deleteMany({resumeId: resume._id});
         await resume.deleteOne();
         res.json({ok:true});
 
 
     })
+);
+const analyzeBody = z.object({
+    targetRole: z.string().min(1, 'targetRole is required'),
+    rawText: z.string().min(1, 'rawText is required'),
+});
+
+router.post(
+    '/:id/analyze',
+    analyzeLimiter,
+    validate( idParam, "params"),
+    validate(analyzeBody, "body"),
+    asyncHandler(async (req, res) => {
+        const resume = await loadOwnedResume(req);
+        const versionId = await loadVersion(resume._id, req.params.versionId);
+        const {analysis, model, promptTokens, responseTokens} = await analyzeResume({
+            targetRole: req.body.targetRole,
+            rawText: req.body.rawText,
+    });
+    const saved = await Analysis.create({
+        userId: req.user._id,
+        resumeId: resume._id,
+        versionId: version._id,
+        atsScore: analysis.atsScore,
+        scoreBreakdown: analysis.scoreBreakdown,
+        issues: analysis.issues,
+        strengths: analysis.strengths,
+        bulletReview: analysis.bulletReview,
+        keywordsPresent: analysis.keywordsPresent,
+        keywordsMissing: analysis.keywordsMissing,
+        summary:analysis.summary,
+        model,
+        promptTokens,
+        responseTokens,
+    })
+    version.latestAnalysis = saved._id;
+    await version.save();
+    res.json({ analysis: saved });
+  })
+);
+
+router.get(
+    '/:id/analysis',
+    validate(idParam, "params"),
+    asyncHandler(async (req, res) => {
+        const resume = await loadOwnedResume(req);
+        const version = await loadVersion(resume._id, req.params.versionId)
+        .sort({createdAt: -1})
+        .lean();
+
+        res.json({analysis});
+    })
 )
+
+router.get(
+    '/:id/versions/:versionId/analysis',
+    validate(
+        z.object({id:objectIdSchema, versionId: objectIdSchema}),
+        'params'
+    ),
+    asyncHandler(async (req, res) => {
+        const resume = await loadOwnedResume(req);
+        const version = await loadVersion(resume._id, req.params.versionId);
+        const analysis = await Anaysis.findOne({
+            resumeId: resume._id,
+            versionId: version._id,
+        })
+        .sort({createdAt: -1})
+        .lean();
+
+        res.json({analysis: analysis || null});
+    })
+)
+
+const rewriteBody = z.object({
+    analysisId : objectIdSchema,
+    rewriteIds: z.array(objectIdSchema).optional(),
+    label: z.string().trim().max(40).optional(),
+});
+
+function applyRewritesToText(rawText, rewrites){
+    let result = rawText;
+    for (const r of rewrites){
+        if(!r.original || !r.rewrite) continue;
+        const idx = new indexOf(r.original, );
+       if(idx >= 0){
+        result = result.slice(0, idx) + r.rewrite + result.slice(idx + r.original.length);
+       } else{
+        result = result + "\n" + r.rewrite;
+       }
+    }
+    return result;
+}
+
+function patchBulletsInSections(sections,rewrites){
+    if(!sections) return null;
+    const cloned = JSON.parse(JSON.stringify(sections));
+    for( const r of rewrites){
+        if( !r?.original || !r?.rewrite) continue;
+        for(const exp of cloned.experience || []){
+            if(!Array.isArray(exp.bullets)) continue;
+            exp.bullets = exp.bullets.map((b) => (b === r.original ? r.rewrite : b));
+        }
+    }
+    return cloned;
+}
+function looksEmpty(sections){
+    if(!sections) return true;
+    const b = sections.basic || {};
+    const hasIdentity = b.name || b.email || b.title;
+    const hasBody = 
+       sections.summary ||
+       sections.experience?.length||
+       sections.education?.length ||
+       sections.skills?.length ;
+    return !hasIdentity && !hasBody;
+}
+router.post(
+    '/:id/rewrite',
+    validate(idParam, "params"),
+    validate(rewriteBody),
+    asyncHandler(async (req, res) => {
+        const resume = await loadOwnedResume(req);
+        const analysis = await Anaysis.findOne({
+            _id: req.body.analysisId,
+            resumeId: resume._id,
+        });
+        if(!analysis) throw ApiError.notFound("analysis not found");
+        const baseVersion = await loadVersion(resume._id, analysis.versionId);
+
+        const selected = req.body.rewriteIds?.length
+        ? analysis.rewrites.filter((r) => req.body.rewriteIds.includes(r._id.toString()))
+        : analysis.rewrites;
+        if(!selected.length) throw ApiError.badRequest("no rewrites selected");
+    
+
+    const newRaw = applyRewritesToText(baseVersion.rawText, selected);
+    const patchedFromBase = patchBulletsInSections(baseVersion.parsedSections, selected);
+    const reparsed = await parseStructured(newRaw);
+    const finalParsed = looksEmpty(reparsed) ? patchedFromBase : reparsed;
+    const nextNumber = resume.latestVersionNumber + 1;
+
+    const newVersion = await ResumeVersion.create({
+        resumeId: resume._id,
+        versionNumber: nextNumber,
+        label: req.body.label || `V${nextNumber}`,
+        rawText: newRaw,
+        parsedSections: finalParsed,
+        sourceType: 'rewrite',
+        parentVersionId: baseVersion._id,
+    });
+    resume.latestVersionNumber = nextNumber;
+    resume.currentVersion = newVersion._id;
+    await resume.save();
+    res.status(201).json({version: newVersion, appliedCount: selected.length});
+
+
+
+
+
+}));
+const diffQuery = z.object({
+   from: objectIdSchema,
+    to: objectIdSchema,
+    mode: z.enum(['words', 'lines']).optional(),
+});
+router.get(
+    '/:id/diff',
+    validate(idParam, "params"),
+    validate(diffQuery, "query"),
+    asyncHandler(async (req, res) => {
+        // Implementation for diff endpoint
+        const resume = await loadOwnedResume(req);
+        const {fromVersion , toVersion} = await Promise.all([
+            loadVersion(resume._id, req.query.from),
+            loadVersion(resume._id, req.query.to),
+        ]);
+        const parts = diffText(fromVersion.rawText, toVersion.rawText, req.query.mode || 'words');
+        res.json({
+            from: { id:fromVersion._id, label: fromVersion.label, versionId: fromVersion._id, versionNumber: fromVersion.versionNumber},
+            to: { id:toVersion._id, label: toVersion.label, versionId: toVersion._id, versionNumber: toVersion.versionNumber},
+            parts,
+            stats: summarize(parts),
+        });
+    
+        
+    })
+);
 module.exports = router;

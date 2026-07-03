@@ -26,8 +26,8 @@ app.use("/api/auth", authRouter);
 app.use("/auth", authRouter);
 app.use("/api/health", healthRouter);
 app.use("/health", healthRouter);
-app.use("/api/resume", resumesRouter);
-app.use("/resume", resumesRouter);
+app.use("/api/resumes", resumesRouter);
+app.use("/resumes", resumesRouter);
 
 app.use(notFound);
 app.use(errorHandler);
